@@ -1,0 +1,24 @@
+{
+  "name": "9082",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Qbali-Weishu/GSB_9082.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/Qbali-Weishu/GSB_9082/issues"
+  },
+  "homepage": "https://github.com/Qbali-Weishu/GSB_9082#readme",
+  "dependencies": {
+    "cron-parser": "^5.5.0"
+  }
+}
