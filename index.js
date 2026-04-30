@@ -3,8 +3,108 @@
 const { CronExpressionParser } = require('cron-parser');
 const readline = require('readline');
 
+// 预检查表达式，识别明显的语法问题
+function preCheckExpression(expression) {
+  const issues = [];
+  
+  // 检查是否有连续的 * 或 ** 模式（通常表示缺少空格）
+  // 例如：0-5**1-5 应该是 0-5 * * 1-5
+  if (/\*\*/.test(expression)) {
+    issues.push({
+      type: 'missing_space',
+      message: '检测到可能缺少空格，表达式中存在连续的 "*" 符号',
+      suggestion: '请检查并在字段之间添加空格，例如：*/15 0-5 * * 1-5'
+    });
+  }
+  
+  // 检查是否有数字后面直接跟 * 的情况（可能缺少空格）
+  // 例如：0-5* 应该是 0-5 *
+  if (/\d\*/.test(expression) || /\*\d/.test(expression)) {
+    // 排除正常的情况，如 */15 或 5*2（但 Cron 中不会有 5*2）
+    // 更准确的检查：数字和 * 之间没有空格，且不是 */ 或 /* 模式
+    if (/(\d+)\*(?!\/)/.test(expression) || /(?<!\/)\*(\d+)/.test(expression)) {
+      issues.push({
+        type: 'missing_space',
+        message: '检测到数字与 "*" 之间可能缺少空格',
+        suggestion: '请检查并在不同字段之间添加空格'
+      });
+    }
+  }
+  
+  // 检查字段数量
+  const fields = expression.trim().split(/\s+/);
+  if (fields.length < 5) {
+    issues.push({
+      type: 'field_count',
+      message: `字段数量不足，当前只有 ${fields.length} 个字段`,
+      suggestion: 'Cron 表达式需要 5 或 6 个字段（秒 分 时 日 月 星期）'
+    });
+  }
+  if (fields.length > 6) {
+    issues.push({
+      type: 'field_count',
+      message: `字段数量过多，当前有 ${fields.length} 个字段`,
+      suggestion: 'Cron 表达式最多支持 6 个字段（秒 分 时 日 月 星期）'
+    });
+  }
+  
+  return issues;
+}
+
+// 根据有效范围判断字段类型
+function getFieldTypeByRange(validStart, validEnd) {
+  const rangeMap = [
+    { start: 0, end: 23, type: '小时', field: 'hour' },
+    { start: 0, end: 59, type: '分钟/秒', field: 'minute_second' },
+    { start: 1, end: 31, type: '日期', field: 'day' },
+    { start: 1, end: 12, type: '月份', field: 'month' },
+    { start: 0, end: 7, type: '星期', field: 'weekday' }
+  ];
+  
+  for (const range of rangeMap) {
+    if (range.start === parseInt(validStart) && range.end === parseInt(validEnd)) {
+      return range;
+    }
+  }
+  
+  return null;
+}
+
+// 根据表达式和错误信息推断字段类型
+function inferFieldType(expression, errorMsg) {
+  const fields = expression.trim().split(/\s+/);
+  
+  // 尝试从错误信息中提取范围信息
+  const rangeMatch = errorMsg.match(/expected range (\d+)-(\d+)/);
+  if (rangeMatch) {
+    const [, validStart, validEnd] = rangeMatch;
+    const fieldType = getFieldTypeByRange(validStart, validEnd);
+    if (fieldType) {
+      return fieldType;
+    }
+  }
+  
+  return null;
+}
+
 // 解析 Cron 表达式并返回未来 n 次执行时间
 function parseCronExpression(expression, count = 10, options = {}) {
+  // 首先进行预检查
+  const preCheckIssues = preCheckExpression(expression);
+  
+  if (preCheckIssues.length > 0) {
+    // 如果有预检查问题，返回预检查的错误信息
+    const errorMessages = preCheckIssues.map(issue => 
+      `${issue.message}\n   💡 ${issue.suggestion}`
+    ).join('\n\n');
+    
+    return {
+      success: false,
+      expression: expression,
+      error: errorMessages
+    };
+  }
+  
   try {
     const interval = CronExpressionParser.parse(expression, options);
     const nextRuns = [];
@@ -28,13 +128,13 @@ function parseCronExpression(expression, count = 10, options = {}) {
     return {
       success: false,
       expression: expression,
-      error: translateErrorMessage(error.message)
+      error: translateErrorMessage(error.message, expression)
     };
   }
 }
 
 // 将错误信息转换为中文友好提示
-function translateErrorMessage(errorMsg) {
+function translateErrorMessage(errorMsg, expression = '') {
   // 字段数量错误
   if (errorMsg.includes('Invalid cron expression, expected 6 fields')) {
     return '字段数量不足，严格模式下需要 6 个字段（秒 分 时 日 月 星期）';
@@ -43,60 +143,78 @@ function translateErrorMessage(errorMsg) {
     return '字段数量过多，最多支持 6 个字段';
   }
   
-  // 范围错误
+  // 范围错误 - 根据有效范围识别字段类型
   const rangeMatch = errorMsg.match(/Constraint error, got range (\d+)-(\d+) expected range (\d+)-(\d+)/);
   if (rangeMatch) {
     const [, start, end, validStart, validEnd] = rangeMatch;
+    const fieldType = getFieldTypeByRange(validStart, validEnd);
+    
+    if (fieldType) {
+      // 特殊处理：分钟/秒范围 (0-59) 需要进一步判断
+      if (fieldType.field === 'minute_second') {
+        // 尝试从表达式中推断是哪个字段
+        const fields = expression.trim().split(/\s+/);
+        if (fields.length === 6) {
+          // 6字段格式：秒 分 时 日 月 星期
+          // 检查哪个字段包含 0-59 范围的错误值
+          for (let i = 0; i < fields.length; i++) {
+            if (fields[i].includes(`${start}-${end}`) || fields[i] === start || fields[i] === end) {
+              if (i === 0) return `秒范围错误：${start}-${end}，有效范围是 0-59`;
+              if (i === 1) return `分钟范围错误：${start}-${end}，有效范围是 0-59`;
+            }
+          }
+        }
+        // 5字段格式：分 时 日 月 星期
+        if (fields.length === 5) {
+          for (let i = 0; i < fields.length; i++) {
+            if (fields[i].includes(`${start}-${end}`) || fields[i] === start || fields[i] === end) {
+              if (i === 0) return `分钟范围错误：${start}-${end}，有效范围是 0-59`;
+            }
+          }
+        }
+        // 默认返回
+        return `分钟/秒范围错误：${start}-${end}，有效范围是 0-59`;
+      }
+      return `${fieldType.type}范围错误：${start}-${end}，有效范围是 ${validStart}-${validEnd}`;
+    }
     return `范围错误：${start}-${end}，有效范围是 ${validStart}-${validEnd}`;
   }
   
-  // 单个值错误
+  // 单个值错误 - 根据有效范围识别字段类型
   const valueMatch = errorMsg.match(/Constraint error, got value (\d+) expected range (\d+)-(\d+)/);
   if (valueMatch) {
     const [, value, validStart, validEnd] = valueMatch;
+    const fieldType = getFieldTypeByRange(validStart, validEnd);
+    
+    if (fieldType) {
+      // 特殊处理：分钟/秒范围 (0-59) 需要进一步判断
+      if (fieldType.field === 'minute_second') {
+        // 尝试从表达式中推断是哪个字段
+        const fields = expression.trim().split(/\s+/);
+        if (fields.length === 6) {
+          // 6字段格式：秒 分 时 日 月 星期
+          // 检查哪个字段包含错误值
+          for (let i = 0; i < fields.length; i++) {
+            if (fields[i] === value || fields[i].includes(value)) {
+              if (i === 0) return `秒值错误：${value}，有效范围是 0-59`;
+              if (i === 1) return `分钟值错误：${value}，有效范围是 0-59`;
+            }
+          }
+        }
+        // 5字段格式：分 时 日 月 星期
+        if (fields.length === 5) {
+          for (let i = 0; i < fields.length; i++) {
+            if (fields[i] === value || fields[i].includes(value)) {
+              if (i === 0) return `分钟值错误：${value}，有效范围是 0-59`;
+            }
+          }
+        }
+        // 默认返回
+        return `分钟/秒值错误：${value}，有效范围是 0-59`;
+      }
+      return `${fieldType.type}值错误：${value}，有效范围是 ${validStart}-${validEnd}`;
+    }
     return `值错误：${value}，有效范围是 ${validStart}-${validEnd}`;
-  }
-  
-  // 小时范围错误 (0-23)
-  if (errorMsg.includes('hour') || errorMsg.includes('Hour')) {
-    if (errorMsg.includes('expected range 0-23')) {
-      return '小时范围错误，有效范围是 0-23';
-    }
-  }
-  
-  // 分钟范围错误 (0-59)
-  if (errorMsg.includes('minute') || errorMsg.includes('Minute')) {
-    if (errorMsg.includes('expected range 0-59')) {
-      return '分钟范围错误，有效范围是 0-59';
-    }
-  }
-  
-  // 秒范围错误 (0-59)
-  if (errorMsg.includes('second') || errorMsg.includes('Second')) {
-    if (errorMsg.includes('expected range 0-59')) {
-      return '秒范围错误，有效范围是 0-59';
-    }
-  }
-  
-  // 日期范围错误 (1-31)
-  if (errorMsg.includes('day') || errorMsg.includes('Day')) {
-    if (errorMsg.includes('expected range 1-31')) {
-      return '日期范围错误，有效范围是 1-31';
-    }
-  }
-  
-  // 月份范围错误 (1-12)
-  if (errorMsg.includes('month') || errorMsg.includes('Month')) {
-    if (errorMsg.includes('expected range 1-12')) {
-      return '月份范围错误，有效范围是 1-12';
-    }
-  }
-  
-  // 星期范围错误 (0-7)
-  if (errorMsg.includes('week') || errorMsg.includes('Week') || errorMsg.includes('dayOfWeek')) {
-    if (errorMsg.includes('expected range 0-7')) {
-      return '星期范围错误，有效范围是 0-7（0和7都表示周日）';
-    }
   }
   
   // 别名错误
